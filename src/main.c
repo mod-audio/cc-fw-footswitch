@@ -4,6 +4,7 @@
 ****************************************************************************************************
 */
 
+#include "chip.h"
 #include "hardware.h"
 #include "serial.h"
 #include "clcd.h"
@@ -51,10 +52,17 @@ struct TAP_TEMPO_T {
 
 static serial_t *g_serial;
 static float g_foot_value[FOOTSWITCHES_COUNT];
-static unsigned int g_welcome_timeout = 200000;
+static volatile unsigned int g_welcome_timeout = 200000;
 static struct TAP_TEMPO_T g_tap_tempo[FOOTSWITCHES_COUNT] = {};
-static cc_assignment_t *g_current_assignment[FOOTSWITCHES_COUNT];
-static int g_pages_amount = 1, g_current_page = 1;
+// Hardware indices throughout, including when a page button is present.
+static cc_assignment_t *volatile g_current_assignment[FOOTSWITCHES_COUNT];
+static volatile uint8_t g_redraw[FOOTSWITCHES_COUNT];
+#ifdef FOOTEX_FOUR_SWITCHES
+static const int g_pages_amount = 1;
+#else
+static int g_pages_amount = 1;
+#endif
+static int g_current_page = 1;
 
 /*
 ****************************************************************************************************
@@ -108,13 +116,11 @@ static void print_page_number(void)
     clcd_print(0, text);
 }
 
-static void handle_tap_tempo(uint8_t actuator_id)
+static void handle_tap_tempo(uint8_t actuator_id, const cc_assignment_t *assignment)
 {
     uint32_t now = hw_uptime();
     uint32_t delta = now - g_tap_tempo[actuator_id].time;
     g_tap_tempo[actuator_id].time = now;
-
-    cc_assignment_t *assignment = g_current_assignment[actuator_id];
 
     // checks if delta almost suits maximum allowed value
     if ((delta > g_tap_tempo[actuator_id ].max) &&
@@ -196,14 +202,21 @@ static void welcome_message(uint8_t boot_mode)
     if (boot_mode == BOOT_SELFTEST)
         clcd_print(1, "SELF-TEST MODE");
     else
+#ifdef FOOTEX_FOUR_SWITCHES
+        clcd_print(1, "FW " CC_FIRMWARE_VERSION " 4-SW");
+#else
         clcd_print(1, "FW VER: " CC_FIRMWARE_VERSION);
+#endif
 }
 
-static void lcd_group_widget(cc_assignment_t *assignment)
+static int foot_index(int actuator)
 {
-    uint8_t id = assignment->actuator_id;
-    if (g_pages_amount > 1)
-        id++;
+    return actuator + (g_pages_amount > 1);
+}
+
+static void lcd_group_widget(const cc_assignment_t *assignment, const str16_t *item_label)
+{
+    uint8_t id = foot_index(assignment->actuator_id);
 
     int lcd = (id & 0x02) >> 1;
 
@@ -223,7 +236,7 @@ static void lcd_group_widget(cc_assignment_t *assignment)
         i = 0;
 
     // copy assignment label
-    for (int char_index = 0; i < assignment->label.size; i++, char_index++)
+    for (int char_index = 0; char_index < assignment->label.size; i++, char_index++)
         buffer[i] = assignment->label.text[char_index];
 
     // make buffer null-terminated
@@ -239,8 +252,6 @@ static void lcd_group_widget(cc_assignment_t *assignment)
         buffer[i] = ' ';
 
     // copy item label
-    str16_t *item_label = &assignment->list_items[assignment->list_index]->label;
-
     uint8_t start_char = 0;
     uint8_t list_string_size = item_label->size + 4;
     if (list_string_size < 16) {
@@ -271,24 +282,27 @@ static void turn_off_leds(void)
     }
 }
 
-static void clear_all(void)
+static void redraw_all(void)
+{
+    for (int i = 0; i < FOOTSWITCHES_COUNT; i++)
+        g_redraw[i] = 1;
+}
+
+static void reset_controls(void)
 {
     turn_off_leds();
-
-    // clear displays
-    clcd_clear(0);
-    clcd_clear(1);
-
-    // print waiting message for all footswitches
     for (int i = 0; i < FOOTSWITCHES_COUNT; i++)
-        waiting_message(i);
+    {
+        g_current_assignment[i] = NULL;
+        g_foot_value[i] = 0.0f;
+        g_tap_tempo[i].state = TT_INIT;
+    }
+    redraw_all();
 }
 
 static void update_leds(cc_assignment_t *assignment)
 {
-    uint8_t id = assignment->actuator_id;
-    if (g_pages_amount > 1)
-        id++;
+    uint8_t id = foot_index(assignment->actuator_id);
 
     if ((assignment->mode & CC_MODE_COLOURED) && (assignment->mode & CC_MODE_OPTIONS))
     {
@@ -314,16 +328,14 @@ static void update_leds(cc_assignment_t *assignment)
         hw_led_set(id, LED_R, assignment->value ? LED_ON : LED_OFF,0,0);
 }
 
-static void update_lcds(cc_assignment_t *assignment)
+static void update_lcds(const cc_assignment_t *assignment, const str16_t *item_label)
 {
     if (assignment->mode & CC_MODE_GROUP) {
-        lcd_group_widget(assignment);
+        lcd_group_widget(assignment, item_label);
         return;
     }
 
-    uint8_t id = assignment->actuator_id;
-    if (g_pages_amount > 1)
-        id++;
+    uint8_t id = foot_index(assignment->actuator_id);
 
     int lcd = (id & 0x02) >> 1;
     int line = id& 0x01;
@@ -338,9 +350,6 @@ static void update_lcds(cc_assignment_t *assignment)
     // copy item label if it's option mode
     if (assignment->mode & (CC_MODE_OPTIONS | CC_MODE_COLOURED))
     {
-        // copy item label
-        str16_t *item_label = &assignment->list_items[assignment->list_index]->label;
-
         int total_string_size = assignment->label.size + item_label->size + 1;
 
         if ((total_string_size < 16) && ((id == 1) || (id == 3))) {
@@ -372,7 +381,7 @@ static void update_lcds(cc_assignment_t *assignment)
         else
             value_size = int_to_str(assignment->value, value_label, sizeof(value_label),0,0);
 
-        str16_t *assignment_unit = &assignment->unit;
+        const str16_t *assignment_unit = &assignment->unit;
 
         int total_string_size = assignment->label.size + value_size + assignment_unit->size + 1;
 
@@ -416,6 +425,46 @@ static void update_lcds(cc_assignment_t *assignment)
     clcd_print(lcd, buffer);
 }
 
+// One dirty flag per physical row. The receiver can replace or release a
+// mapping at any time, including while the foreground is writing an LCD.
+static void refresh_display(void)
+{
+    static unsigned int next;
+    const unsigned int foot = next;
+    next = (next + 1) % FOOTSWITCHES_COUNT;
+    if (!g_redraw[foot])
+        return;
+
+    cc_assignment_t copy;
+    str16_t item = {0};
+
+    // Snapshot the assignment and selected label under the IRQ mask.
+    // The target's CMSIS IRQ intrinsics do not include compiler barriers.
+    const uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    __asm volatile ("" ::: "memory");
+    g_redraw[foot] = 0;
+    const cc_assignment_t *assignment = g_current_assignment[foot];
+    if (assignment)
+    {
+        copy = *assignment;
+        if (copy.list_items && copy.list_index < copy.list_count &&
+            copy.list_index < CC_OPTIONS_LIST_FRAME_SIZE && copy.list_items[copy.list_index])
+            item = copy.list_items[copy.list_index]->label;
+    }
+    __asm volatile ("" ::: "memory");
+    __set_PRIMASK(mask);
+
+    if (assignment)
+        update_lcds(&copy, &item);
+    else
+    {
+        clcd_cursor_set(foot / 2, foot % 2, 0);
+        clcd_print(foot / 2, CLEAR_LINE);
+        waiting_message(foot);
+    }
+}
+
 static void serial_recv(void *arg)
 {
     cc_data_t *data = arg;
@@ -455,18 +504,21 @@ static void events_cb(void *arg)
     }
     else if (event->id == CC_EV_ASSIGNMENT)
     {
-        // force cleaning if still on welcome message
+        // Replace the welcome message without blocking the UART.
         if (g_welcome_timeout > 0)
         {
             g_welcome_timeout = 0;
-            clear_all();
+            redraw_all();
 
             if (g_pages_amount > 1)
                 hw_led_set(0, LED_R, LED_ON, 0, 0);
         }
 
         cc_assignment_t *assignment = event->data;
-        g_current_assignment[assignment->actuator_id] = assignment;
+        const int foot = foot_index(assignment->actuator_id);
+        if ((unsigned int)foot >= FOOTSWITCHES_COUNT)
+            return;
+        g_current_assignment[foot] = assignment;
 
         if (assignment->mode & CC_MODE_TAP_TEMPO)
         {
@@ -494,78 +546,74 @@ static void events_cb(void *arg)
                     max = TAP_TEMPO_DEFAULT_TIMEOUT;
             }
 
-            g_tap_tempo[assignment->actuator_id].time = 0;
-            g_tap_tempo[assignment->actuator_id].max = max;
-            g_tap_tempo[assignment->actuator_id].state = TT_COUNTING;
+            g_tap_tempo[foot].time = 0;
+            g_tap_tempo[foot].max = max;
+            g_tap_tempo[foot].state = TT_COUNTING;
         }
 
         update_leds(assignment);
-        update_lcds(assignment);
-
-        serial_flush(g_serial);
+        g_redraw[foot] = 1;
     }
 
     else if (event->id == CC_EV_UNASSIGNMENT)
     {
-        int *act_id = event->data;
-        int actuator_id = *act_id;
-        int hw_actuator_id = actuator_id;
+        const int actuator = *(int *)event->data;
+        const int foot = foot_index(actuator);
+        if (actuator < 0 || foot >= FOOTSWITCHES_COUNT)
+            return;
 
-        if (g_pages_amount > 1)
-            hw_actuator_id++;
-
-        int lcd = (hw_actuator_id & 0x02) >> 1;
-        int line = hw_actuator_id & 0x01;
-
-        // clear lcd line
-        clcd_cursor_set(lcd, line, 0);
-        clcd_print(lcd, CLEAR_LINE);
-
-        waiting_message(hw_actuator_id);
-
-        // turn off leds
-        hw_led_set(hw_actuator_id, LED_W, LED_OFF, 0, 0);
-
-        //properly clear all values
-        g_tap_tempo[actuator_id].time = 0;
-        g_tap_tempo[actuator_id].max = 0;
-        g_tap_tempo[actuator_id].state = TT_INIT;
+        g_current_assignment[foot] = NULL;
+        g_foot_value[foot] = 0.0f;
+        g_tap_tempo[foot].state = TT_INIT;
+        hw_led_set(foot, LED_W, LED_OFF, 0, 0);
+        g_redraw[foot] = 1;
     }
 
     else if (event->id == CC_EV_UPDATE)
     {
         cc_assignment_t *assignment = event->data;
 
-        if (assignment->mode != CC_MODE_OPTIONS) {
+        const int foot = foot_index(assignment->actuator_id);
+        if ((unsigned int)foot < FOOTSWITCHES_COUNT && g_current_assignment[foot] == assignment &&
+            assignment->mode != CC_MODE_OPTIONS) {
             update_leds(assignment);
-            update_lcds(assignment);
+            g_redraw[foot] = 1;
         }
     }
 
     else if (event->id == CC_CMD_SET_VALUE)
     {
         cc_set_value_t *set_value = event->data;
-        cc_assignment_t *assignment = g_current_assignment[set_value->actuator_id];
+        const int foot = foot_index(set_value->actuator_id);
+        if ((unsigned int)foot >= FOOTSWITCHES_COUNT)
+            return;
+        cc_assignment_t *assignment = g_current_assignment[foot];
+        if (!assignment || assignment->id != set_value->assignment_id)
+            return;
 
         if (assignment->mode & CC_MODE_OPTIONS)
             assignment->list_index = set_value->value;
 
         assignment->value = set_value->value;
         update_leds(assignment);
-        update_lcds(assignment);
+        g_redraw[foot] = 1;
     }
 
     else if (event->id == CC_EV_ENUM_UPDATE)
     {
         cc_assignment_t *assignment = event->data;
 
-        if (!(assignment->mode & CC_MODE_GROUP))
-            update_lcds(assignment);
+        if (assignment && !(assignment->mode & CC_MODE_GROUP))
+        {
+            const int foot = foot_index(assignment->actuator_id);
+            if ((unsigned int)foot < FOOTSWITCHES_COUNT && g_current_assignment[foot] == assignment)
+                g_redraw[foot] = 1;
+        }
     }
 
     else if (event->id == CC_EV_MASTER_RESETED)
     {
-        clear_all();
+        reset_controls();
     }
 }
 
@@ -593,12 +641,14 @@ int main(void)
         setting_set(CC_CHAIN_ID_ID, chain_id);
     }
 
+#ifndef FOOTEX_FOUR_SWITCHES
     g_pages_amount = setting_get(PAGE_SETTING_ID);
 
-    if ((g_pages_amount < 0) || (g_pages_amount > 3)) {
+    if ((g_pages_amount < 1) || (g_pages_amount > MAX_PAGES)) {
         g_pages_amount = 1;
         setting_set(PAGE_SETTING_ID, g_pages_amount);
     }
+#endif
 
     for (uint8_t j = 0; j < (FOOTSWITCHES_COUNT); j++)
     {
@@ -621,7 +671,7 @@ int main(void)
         cc_actuator_config_t actuator_config;
         actuator_config.type = CC_ACTUATOR_MOMENTARY;
         actuator_config.name = name;
-        actuator_config.value = &g_foot_value[(g_pages_amount > 1) ? i+1 : i];
+        actuator_config.value = &g_foot_value[foot_index(i)];
         actuator_config.min = 0.0;
         actuator_config.max = 1.0;
         actuator_config.supported_modes = CC_MODE_TOGGLE | CC_MODE_TRIGGER | CC_MODE_OPTIONS | CC_MODE_TAP_TEMPO | CC_MODE_COLOURED | CC_MODE_MOMENTARY;
@@ -658,7 +708,7 @@ int main(void)
     while (1) {
         if (g_welcome_timeout > 0) {
             if (--g_welcome_timeout == 0) {
-                clear_all();
+                redraw_all();
                 if (g_pages_amount > 1)
                     hw_led_set(0, LED_R, LED_ON, 0, 0);
             }
@@ -667,6 +717,9 @@ int main(void)
         for (int i = 0; i < FOOTSWITCHES_COUNT; i++)
         {
             int button_status = hw_button(i);
+            cc_assignment_t *assignment = g_current_assignment[i];
+            if (!assignment && !(g_pages_amount > 1 && i == 0))
+                continue;
 
             if (button_status == BUTTON_PRESSED)
             {
@@ -678,7 +731,7 @@ int main(void)
                     else
                         g_current_page = 1;
 
-                    clear_all();
+                    reset_controls();
 
                     hw_led_set(i, LED_W, LED_OFF, 0, 0);
                     //keep colors in sync with Dwarf/DuoX pages
@@ -696,8 +749,6 @@ int main(void)
                         break;
                     }
 
-                    print_page_number();
-
                     //send CC command to request now actuators
                     cc_request_page(g_current_page);
 
@@ -706,16 +757,16 @@ int main(void)
                 }
                 else
                 {
-                    if (g_current_assignment[i]->mode & (CC_MODE_TRIGGER | CC_MODE_OPTIONS) && !(g_current_assignment[i]->mode & CC_MODE_COLOURED))
+                    if (assignment->mode & (CC_MODE_TRIGGER | CC_MODE_OPTIONS) && !(assignment->mode & CC_MODE_COLOURED))
                     {
                         //update leds
                         hw_led_set(i, LED_G, LED_OFF,0,0);
                         hw_led_set(i, LED_W, LED_ON,0,0);
                     }
-                    else if (g_current_assignment[i]->mode & CC_MODE_TAP_TEMPO)
+                    else if (assignment->mode & CC_MODE_TAP_TEMPO)
                     {
                         //handle tap tempo
-                        handle_tap_tempo(i);
+                        handle_tap_tempo(i, assignment);
                         continue;
                     }
 
@@ -725,11 +776,11 @@ int main(void)
 
             else if (button_status == BUTTON_RELEASED)
             {
-                if (((g_pages_amount > 1) && (i == 0)) || (g_current_assignment[i]->mode & CC_MODE_TAP_TEMPO))
+                if (((g_pages_amount > 1) && (i == 0)) || (assignment->mode & CC_MODE_TAP_TEMPO))
                 {
                     continue;
                 }
-                else if (g_current_assignment[i]->mode & (CC_MODE_TRIGGER | CC_MODE_OPTIONS) && !(g_current_assignment[i]->mode & CC_MODE_COLOURED))
+                else if (assignment->mode & (CC_MODE_TRIGGER | CC_MODE_OPTIONS) && !(assignment->mode & CC_MODE_COLOURED))
                 {
                     //update leds
                     hw_led_set(i, LED_W, LED_OFF,0,0);
@@ -741,6 +792,7 @@ int main(void)
         }
 
         cc_process();
+        refresh_display();
     }
 
     return 0;

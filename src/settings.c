@@ -9,7 +9,7 @@
 #include "clcd.h"
 #include "chip.h"
 #include "config.h"
-#include "utils.h"
+#include "util.h"
 #include "settings.h"
 
 /*
@@ -88,7 +88,11 @@ void write_screen_settings(int pages, int chainID)
     char value_str_bfr[6];
 
     clcd_cursor_set(1, CLCD_LINE1, 0);
+#ifdef FOOTEX_FOUR_SWITCHES
+    clcd_print(1, "Pages (fixed):");
+#else
     clcd_print(1, "Pages:");
+#endif
     int_to_str(pages, value_str_bfr, sizeof(value_str_bfr), 1, 0);
     clcd_cursor_set(1, CLCD_LINE1, 15);
     clcd_print(1, value_str_bfr);
@@ -108,11 +112,10 @@ void write_screen_settings(int pages, int chainID)
 
 int setting_get(uint8_t setting_id)
 {
-    char MSG_BFR[6];
-
-    read_eeprom(setting_id, MSG_BFR);
-
-    return atoi(MSG_BFR);
+    // Each setting occupies exactly one ASCII byte in EEPROM.
+    char digit = 0;
+    read_eeprom(setting_id, &digit);
+    return digit >= '0' && digit <= '9' ? digit - '0' : -1;
 }
 
 void setting_set(uint8_t setting_id, uint32_t value)
@@ -137,12 +140,22 @@ void settings_screen_run(void)
     hw_led_set(0, LED_G, LED_ON, 0, 0);
 
     //get the saved settings to display
+#ifdef FOOTEX_FOUR_SWITCHES
+    const uint32_t page_setting = 1;
+#else
     uint32_t page_setting = setting_get(PAGE_SETTING_ID);
+    if (page_setting < 1 || page_setting > MAX_PAGES)
+        page_setting = 1;
+#endif
     uint32_t chain_id = setting_get(CC_CHAIN_ID_ID);
+    if (chain_id > 8)
+        chain_id = 1;
 
     write_screen_settings(page_setting, chain_id);
 
+#ifndef FOOTEX_FOUR_SWITCHES
     hw_led_set(2, LED_W, LED_ON, 0, 0);
+#endif
     hw_led_set(3, LED_W, LED_ON, 0, 0);
 
     while (1)
@@ -155,7 +168,9 @@ void settings_screen_run(void)
                 //first button means exit (or in the furute next menu item)
                 if (i == 0)
                 {
+#ifndef FOOTEX_FOUR_SWITCHES
                     setting_set(PAGE_SETTING_ID, page_setting);
+#endif
                     setting_set(CC_CHAIN_ID_ID, chain_id);
 
                     // ask user to reboot
@@ -178,17 +193,17 @@ void settings_screen_run(void)
                     //lock the device till reboot
                     while (1); 
                 }
-                //set setting
+#ifndef FOOTEX_FOUR_SWITCHES
                 else if (i == 2)
                 {
-                    if (page_setting < 3)
+                    if (page_setting < MAX_PAGES)
                         page_setting++;
                     else
                         page_setting = 1;
 
                     write_screen_settings(page_setting, chain_id);
                 }
-                //set setting
+#endif
                 else if (i == 3)
                 {
                     if (chain_id < 8)

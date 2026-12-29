@@ -100,18 +100,18 @@ serial_t* serial_init(uint32_t baud_rate, void (*receive_cb)(void *arg))
     Chip_UART_SetupFIFOS(LPC_USART, (UART_FCR_FIFO_EN | UART_FCR_TRG_LEV2));
     Chip_UART_TXEnable(LPC_USART);
 
+    // create ring buffers
+    RingBuffer_Init(&serial->rx_rb, &serial->rx_buffer, 1, RX_BUFFER_SIZE);
+
+    // set serial callback
+    serial->receive_cb = receive_cb;
+
     // enable receive data and line status interrupt
     Chip_UART_IntEnable(LPC_USART, (UART_IER_RBRINT | UART_IER_RLSINT));
 
     // preemption = 1, sub-priority = 1
     NVIC_SetPriority(UART0_IRQn, 1);
     NVIC_EnableIRQ(UART0_IRQn);
-
-    // create ring buffers
-    RingBuffer_Init(&serial->rx_rb, &serial->rx_buffer, 1, RX_BUFFER_SIZE);
-
-    // set serial callback
-    serial->receive_cb = receive_cb;
 
     return serial;
 }
@@ -136,9 +136,4 @@ void serial_send(serial_t *serial, serial_data_t *sdata)
 void serial_baud_rate_set(uint32_t baud_rate)
 {
     Chip_UART_SetBaud(LPC_USART, baud_rate);
-}
-
-void serial_flush(serial_t *serial)
-{
-    RingBuffer_Flush(&serial->rx_rb);
 }

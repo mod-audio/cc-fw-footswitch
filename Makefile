@@ -58,6 +58,12 @@ SRC = $(wildcard $(SRC_DIR)/*.c)
 SRC += $(wildcard $(SRC_DIR)/cpu/$(CPU_SERIES)/*.c) $(wildcard $(SRC_DIR)/cc/*.c)
 ASM = $(wildcard $(SRC_DIR)/cpu/$(CPU_SERIES)/*.s)
 OBJ = $(SRC:.c=.o) $(ASM:.s=.o)
+# Only these two translation units need the single-page setting.
+# Use distinct objects and output directories so profiles can be alternated.
+ifeq ($(FOUR_SWITCHES),1)
+OUT_DIR = out-four
+OBJ := $(filter-out src/main.o src/settings.o,$(OBJ)) src/main.four.o src/settings.four.o
+endif
 ELF = $(OUT_DIR)/$(PROJECT).elf
 
 # rules
@@ -74,6 +80,9 @@ ifeq ($(CCC_ANALYZER_OUTPUT_FORMAT),)
 	$(CHECKSUM) $(@:.elf=.bin)
 	$(SIZE) $@
 endif
+
+%.four.o: %.c
+	$(CC) $(CFLAGS) -DFOOTEX_FOUR_SWITCHES -o $@ -c $<
 
 %.o: %.c
 	$(CC) $(CFLAGS) -o $@ -c $<
